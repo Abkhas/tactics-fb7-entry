@@ -1,5 +1,6 @@
 [
-  { "name": "1-title.jpg", "query": "?shot=title&seed=7" },
-  { "name": "2-aim.jpg", "query": "?shot=play&seed=7" },
-  { "name": "3-tower.jpg", "query": "?shot=tower&seed=11" }
+  { "name": "1-title.jpg", "query": "?shot=title" },
+  { "name": "2-battle.jpg", "query": "?shot=battle" },
+  { "name": "3-boss.jpg", "query": "?shot=boss" },
+  { "name": "4-victory.jpg", "query": "?shot=victory" }
 ]

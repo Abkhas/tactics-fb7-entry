@@ -1,17 +1,24 @@
 // Drawing only: the battle state in, pixels out. The board fills its frame on the bright
 // sheet, units are drawn large (a body, a class silhouette and a side ring), and every overlay
-// (move reach, ability range, the aim preview, floating numbers) sits under or over the units
-// without hiding the board: overlays are tints on the tiles, never a curtain over them.
+// (move reach, ability range, the aim preview, the boss's telegraph, floating numbers) sits
+// under or over the units without hiding the board: overlays are tints on the tiles, never a
+// curtain over them.
 //
 // Layout: the 1280x720 sheet holds the HUD column on the left and the board on the right.
 
 import { BOARD, FONT, HUD, MONO, PALETTE, STRIP, VIEW } from './config.js';
 import { factionOf } from './factions.js';
-import { coverAt, terrainAt } from './grid.js';
+import { coverAt } from './grid.js';
 import { abilityTargets, moveTiles } from './battle.js';
+import { ABILITY } from './abilities.js';
+import { RELICS, RANKS, STAMPS, rankFor } from './ledger.js';
+import { MAPS } from './maps.js';
+import { campaignScore } from './campaign.js';
+import { CLASSES } from './classes.js';
 
 export const SCREEN_TITLE = 'title';
-export const SCREEN_BRIEF = 'brief';
+export const SCREEN_CAMPAIGN = 'campaign';
+export const SCREEN_CAMP = 'camp';
 export const SCREEN_BATTLE = 'battle';
 export const SCREEN_WON = 'won';
 export const SCREEN_LOST = 'lost';
@@ -23,6 +30,8 @@ const FLOORS = {
   r: PALETTE.ridge,
   h: PALETTE.hazard,
   v: PALETTE.void,
+  w: PALETTE.shallow,
+  d: PALETTE.deep,
 };
 
 export function tileRect(x, y) {
@@ -75,10 +84,25 @@ export function createRenderer(canvas) {
     ctx.closePath();
   }
 
+  function wrapText(value, x, y, maxWidth, lineHeight, size, colour, weight = '400') {
+    font(size, weight);
+    const words = value.split(' ');
+    let line = '';
+    let lineY = y;
+    for (const word of words) {
+      const test = line ? `${line} ${word}` : word;
+      if (ctx.measureText(test).width > maxWidth && line) {
+        text(line, x, lineY, size, colour, weight);
+        line = word;
+        lineY += lineHeight;
+      } else line = test;
+    }
+    if (line) text(line, x, lineY, size, colour, weight);
+  }
+
   // ---- terrain ----
 
   function drawBoard(state) {
-    // The board frame: a thick ink border and a shadow, so the board reads as a table.
     const frameX = BOARD.x - 8;
     const frameY = BOARD.y - 8;
     const frameW = BOARD.cols * BOARD.tile + 16;
@@ -106,7 +130,6 @@ export function createRenderer(canvas) {
     const cx = rect.x + rect.w / 2;
     const cy = rect.y + rect.h / 2;
     if (symbol === 'c') {
-      // Cover: a low block wall along the bottom of the tile.
       ctx.fillStyle = '#9dbb93';
       ctx.fillRect(rect.x + 12, rect.y + rect.h - 24, rect.w - 24, 12);
       ctx.fillStyle = '#7ea174';
@@ -143,20 +166,24 @@ export function createRenderer(canvas) {
       ctx.quadraticCurveTo(cx + 18, cy, cx, rect.y + rect.h - 18);
       ctx.quadraticCurveTo(cx - 18, cy, cx, rect.y + 16);
       ctx.fill();
-    } else if (symbol === 'v') {
-      // Void: a pale well of static.
-      ctx.strokeStyle = '#9cc0cd';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.arc(cx, cy, 16, 0, Math.PI * 2);
-      ctx.stroke();
-      for (let ring = 1; ring < 3; ring += 1) {
+    } else if (symbol === 'v' || symbol === 'w' || symbol === 'd') {
+      // Water: soft waves, deeper water darker and wider.
+      const deep = symbol === 'v' || symbol === 'd';
+      ctx.strokeStyle = deep ? '#6fa9c2' : '#a9cfdd';
+      ctx.lineWidth = deep ? 2.5 : 1.8;
+      for (let wave = 0; wave < 3; wave += 1) {
+        const wy = rect.y + 26 + wave * 14;
         ctx.beginPath();
-        ctx.arc(cx, cy, 6 + ring * 8, ring, ring + Math.PI * 1.2);
+        ctx.moveTo(rect.x + 12, wy);
+        ctx.quadraticCurveTo(cx - 6, wy - 6, cx, wy);
+        ctx.quadraticCurveTo(cx + 6, wy + 6, rect.x + rect.w - 12, wy);
         ctx.stroke();
       }
+      if (symbol === 'd') {
+        ctx.fillStyle = 'rgba(34, 36, 44, 0.12)';
+        ctx.fillRect(rect.x + 2, rect.y + 2, rect.w - 4, rect.h - 4);
+      }
     }
-    // Cover pips on any tile with cover: one dot per 15%.
     const cover = coverAt(state.grid, x, y);
     if (cover > 0) {
       for (let pip = 0; pip < cover / 15; pip += 1) {
@@ -181,13 +208,12 @@ export function createRenderer(canvas) {
     if (!unit || unit.side !== 'ally') return;
     if (!ui.abilityId || ui.moving) {
       const tiles = moveTiles(state, unit);
-      for (const tile of tiles.values()) tintTile(tile.x, tile.y, 'rgba(31, 111, 235, 0.16)');
-      if (ui.path) for (const step of ui.path) tintTile(step.x, step.y, 'rgba(31, 111, 235, 0.42)');
+      for (const tile of tiles.values()) tintTile(tile.x, tile.y, 'rgba(14, 116, 144, 0.14)');
+      if (ui.path) for (const step of ui.path) tintTile(step.x, step.y, 'rgba(14, 116, 144, 0.4)');
     }
     if (ui.abilityId) {
-      const targets = abilityTargets(state, unit, ui.abilityId);
-      for (const tile of targets) {
-        tintTile(tile.x, tile.y, 'rgba(233, 164, 0, 0.22)');
+      for (const tile of abilityTargets(state, unit, ui.abilityId)) {
+        tintTile(tile.x, tile.y, 'rgba(233, 164, 0, 0.2)');
         const rect = tileRect(tile.x, tile.y);
         ctx.strokeStyle = 'rgba(233, 164, 0, 0.9)';
         ctx.lineWidth = 2;
@@ -197,13 +223,13 @@ export function createRenderer(canvas) {
   }
 
   function drawAim(state, ui) {
-    if (!ui.aim || !ui.abilityId) return;
+    if (!ui.aim) return;
     const rect = tileRect(ui.aim.x, ui.aim.y);
     ctx.strokeStyle = PALETTE.ink;
     ctx.lineWidth = 3;
     ctx.strokeRect(rect.x + 2, rect.y + 2, rect.w - 4, rect.h - 4);
-    if (ui.abilityId === 'mortar') {
-      // Blast preview: the 9 tiles the mortar would hit.
+    const ability = ui.abilityId ? ABILITY[ui.abilityId] : null;
+    if (ability?.shape === 'blast') {
       for (let dy = -1; dy <= 1; dy += 1) {
         for (let dx = -1; dx <= 1; dx += 1) {
           const x = ui.aim.x + dx;
@@ -216,6 +242,39 @@ export function createRenderer(canvas) {
         }
       }
     }
+    if (ability?.shape === 'line') {
+      const dx = Math.sign(ui.aim.x - (ui.activeUnit?.x ?? 0));
+      const dy = Math.sign(ui.aim.y - (ui.activeUnit?.y ?? 0));
+      for (let step = 1; step <= (ability.reach ?? 3); step += 1) {
+        const x = (ui.activeUnit?.x ?? 0) + dx * step;
+        const y = (ui.activeUnit?.y ?? 0) + dy * step;
+        if (x < 0 || y < 0 || x >= BOARD.cols || y >= BOARD.rows) break;
+        const line = tileRect(x, y);
+        ctx.strokeStyle = 'rgba(224, 83, 43, 0.7)';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(line.x + 10, line.y + 10, line.w - 20, line.h - 20);
+      }
+    }
+  }
+
+  /** The boss's telegraphed tile: a dashed ring and a crosshair, red and unmissable. */
+  function drawTelegraph(state) {
+    const hint = state.telegraph;
+    if (!hint) return;
+    const rect = tileRect(hint.x, hint.y);
+    ctx.save();
+    ctx.strokeStyle = PALETTE.deepCourt;
+    ctx.lineWidth = 4;
+    ctx.setLineDash([10, 7]);
+    ctx.strokeRect(rect.x + 8, rect.y + 8, rect.w - 16, rect.h - 16);
+    ctx.setLineDash([]);
+    ctx.beginPath();
+    ctx.moveTo(rect.x + rect.w / 2 - 14, rect.y + rect.h / 2);
+    ctx.lineTo(rect.x + rect.w / 2 + 14, rect.y + rect.h / 2);
+    ctx.moveTo(rect.x + rect.w / 2, rect.y + rect.h / 2 - 14);
+    ctx.lineTo(rect.x + rect.w / 2, rect.y + rect.h / 2 + 14);
+    ctx.stroke();
+    ctx.restore();
   }
 
   // ---- units ----
@@ -227,26 +286,27 @@ export function createRenderer(canvas) {
     const faction = factionOf(unit.faction);
     const active = ui.activeUnit && ui.activeUnit.id === unit.id;
     const flash = unit.flash > 0;
+    const colour = unit.side === 'ally' ? PALETTE.crew : faction.colour;
 
     // Shadow and side ring.
     ctx.fillStyle = 'rgba(34, 36, 44, 0.18)';
     ctx.beginPath();
     ctx.ellipse(cx, rect.y + rect.h - 12, 20, 6, 0, 0, Math.PI * 2);
     ctx.fill();
-    ctx.fillStyle = unit.side === 'ally' ? PALETTE.ally : faction.colour;
+    ctx.globalAlpha = 0.16;
+    ctx.fillStyle = colour;
     ctx.beginPath();
     ctx.arc(cx, cy + 2, unit.boss ? 30 : 24, 0, Math.PI * 2);
-    ctx.globalAlpha = 0.18;
     ctx.fill();
     ctx.globalAlpha = 1;
-    ctx.strokeStyle = unit.side === 'ally' ? PALETTE.ally : faction.colour;
+    ctx.strokeStyle = colour;
     ctx.lineWidth = active ? 4 : 2.5;
     ctx.beginPath();
     ctx.arc(cx, cy + 2, unit.boss ? 30 : 24, 0, Math.PI * 2);
     ctx.stroke();
 
     // Body.
-    ctx.fillStyle = flash ? PALETTE.white : unit.side === 'ally' ? PALETTE.ally : faction.colour;
+    ctx.fillStyle = flash ? PALETTE.white : colour;
     ctx.beginPath();
     ctx.arc(cx, cy - 4, unit.boss ? 17 : 13, 0, Math.PI * 2);
     ctx.fill();
@@ -257,7 +317,7 @@ export function createRenderer(canvas) {
     ctx.lineWidth = 3;
     const top = cy - 4;
     switch (unit.shape) {
-      case 'lancer': // a forward blade
+      case 'lancer':
         ctx.beginPath();
         ctx.moveTo(cx - 6, top + 8);
         ctx.lineTo(cx + 10, top - 8);
@@ -265,19 +325,18 @@ export function createRenderer(canvas) {
         ctx.closePath();
         ctx.fill();
         break;
-      case 'scout': // a chevron
+      case 'scout':
         ctx.beginPath();
         ctx.moveTo(cx - 7, top + 7);
         ctx.lineTo(cx, top - 8);
         ctx.lineTo(cx + 7, top + 7);
         ctx.stroke();
         break;
-      case 'patch': { // a cross
+      case 'patch':
         ctx.fillRect(cx - 2.5, top - 8, 5, 16);
         ctx.fillRect(cx - 8, top - 2.5, 16, 5);
         break;
-      }
-      case 'relay': { // a ring with a core
+      case 'relay':
         ctx.beginPath();
         ctx.arc(cx, top, 7, 0, Math.PI * 2);
         ctx.stroke();
@@ -285,8 +344,7 @@ export function createRenderer(canvas) {
         ctx.arc(cx, top, 2.5, 0, Math.PI * 2);
         ctx.fill();
         break;
-      }
-      case 'bulwark': { // a shield
+      case 'bulwark':
         ctx.beginPath();
         ctx.moveTo(cx - 7, top - 7);
         ctx.lineTo(cx + 7, top - 7);
@@ -296,11 +354,10 @@ export function createRenderer(canvas) {
         ctx.closePath();
         ctx.fill();
         break;
-      }
-      case 'grunt': // a bar
+      case 'grunt':
         ctx.fillRect(cx - 7, top - 3, 14, 6);
         break;
-      case 'gunner': // a bolt
+      case 'gunner':
         ctx.beginPath();
         ctx.moveTo(cx - 5, top - 8);
         ctx.lineTo(cx + 4, top - 2);
@@ -308,28 +365,24 @@ export function createRenderer(canvas) {
         ctx.lineTo(cx + 5, top + 8);
         ctx.stroke();
         break;
-      case 'sapper': { // a hammer head
+      case 'sapper':
         ctx.fillRect(cx - 7, top - 8, 10, 7);
         ctx.fillRect(cx - 3, top - 2, 4, 10);
         break;
-      }
-      case 'mortar': { // an arc
+      case 'mortar':
         ctx.beginPath();
         ctx.arc(cx, top + 4, 8, Math.PI, Math.PI * 2);
         ctx.stroke();
         break;
-      }
-      case 'acolyte': { // a crescent
+      case 'acolyte':
         ctx.beginPath();
         ctx.arc(cx, top, 7, 0.4, Math.PI * 1.6);
         ctx.stroke();
         break;
-      }
-      case 'brute': { // a square fist
+      case 'brute':
         ctx.fillRect(cx - 7, top - 6, 14, 12);
         break;
-      }
-      case 'seer': { // a triangle eye
+      case 'seer':
         ctx.beginPath();
         ctx.moveTo(cx, top - 8);
         ctx.lineTo(cx + 8, top + 6);
@@ -337,16 +390,14 @@ export function createRenderer(canvas) {
         ctx.closePath();
         ctx.stroke();
         break;
-      }
-      case 'echo': { // a dotted ghost
+      case 'echo':
         for (let dot = 0; dot < 3; dot += 1) {
           ctx.beginPath();
           ctx.arc(cx - 6 + dot * 6, top + (dot % 2 === 0 ? -4 : 4), 2.4, 0, Math.PI * 2);
           ctx.fill();
         }
         break;
-      }
-      case 'boss': { // a crown of eyes
+      case 'boss':
         ctx.beginPath();
         ctx.arc(cx, top, 6, 0, Math.PI * 2);
         ctx.stroke();
@@ -357,7 +408,6 @@ export function createRenderer(canvas) {
           ctx.fill();
         }
         break;
-      }
       default:
         ctx.fillRect(cx - 5, top - 5, 10, 10);
     }
@@ -371,20 +421,15 @@ export function createRenderer(canvas) {
     ctx.fillStyle = unit.side === 'ally' ? PALETTE.good : PALETTE.bad;
     ctx.fillRect(barX, barY, barW * Math.max(0, unit.hp / unit.maxHp), 5);
     let pipX = barX;
-    if (unit.guard) {
-      ctx.fillStyle = PALETTE.ally;
+    const pip = (colour) => {
+      ctx.fillStyle = colour;
       ctx.fillRect(pipX, barY - 8, 6, 6);
       pipX += 9;
-    }
-    if (unit.pinned) {
-      ctx.fillStyle = PALETTE.bad;
-      ctx.fillRect(pipX, barY - 8, 6, 6);
-      pipX += 9;
-    }
-    if (unit.hitBonus) {
-      ctx.fillStyle = PALETTE.gold;
-      ctx.fillRect(pipX, barY - 8, 6, 6);
-    }
+    };
+    if (unit.guard) pip(PALETTE.crew);
+    if (unit.pinned) pip(PALETTE.bad);
+    if (unit.hitBonus) pip(PALETTE.gold);
+    if (unit.marked) pip(PALETTE.court);
     if (active) {
       ctx.fillStyle = PALETTE.ink;
       ctx.beginPath();
@@ -424,13 +469,13 @@ export function createRenderer(canvas) {
       ctx.strokeStyle = current ? PALETTE.ink : PALETTE.line;
       ctx.stroke();
       const faction = factionOf(unit.faction);
-      ctx.fillStyle = unit.side === 'ally' ? PALETTE.ally : faction.colour;
+      ctx.fillStyle = unit.side === 'ally' ? PALETTE.crew : faction.colour;
       ctx.beginPath();
-      ctx.arc(x + 14, STRIP.y + 18, 6, 0, Math.PI * 2);
+      ctx.arc(x + 12, STRIP.y + 18, 6, 0, Math.PI * 2);
       ctx.fill();
       const label = unit.name.split(' ').slice(-1)[0];
-      text(label.slice(0, Math.floor((chip - 26) / 6)), x + 26, STRIP.y + 22, 10, current ? PALETTE.white : PALETTE.ink, '600');
-      text(`${unit.hp}`, x + 14, STRIP.y + 40, 10, current ? PALETTE.white : PALETTE.inkSoft, '700', MONO);
+      text(label.slice(0, Math.max(3, Math.floor((chip - 22) / 6))), x + 22, STRIP.y + 22, 9.5, current ? PALETTE.white : PALETTE.ink, '600');
+      text(`${unit.hp}`, x + 12, STRIP.y + 40, 10, current ? PALETTE.white : PALETTE.inkSoft, '700', MONO);
     }
   }
 
@@ -439,59 +484,130 @@ export function createRenderer(canvas) {
   function drawTitle(ui) {
     ctx.fillStyle = PALETTE.sheet;
     ctx.fillRect(0, 0, VIEW.width, VIEW.height);
-    // A decorative board behind the title.
+    // A decorative tide behind the title.
     for (let y = 0; y < 8; y += 1) {
       for (let x = 0; x < 16; x += 1) {
         ctx.fillStyle = (x + y) % 2 === 0 ? '#f1ead9' : '#ece4d1';
         ctx.fillRect(x * 80, y * 90, 80, 90);
       }
     }
+    ctx.fillStyle = 'rgba(169, 211, 228, 0.35)';
+    for (let band = 0; band < 3; band += 1) {
+      ctx.beginPath();
+      ctx.moveTo(0, 560 + band * 26);
+      for (let x = 0; x <= VIEW.width; x += 40) {
+        ctx.quadraticCurveTo(x + 20, 552 + band * 26, x + 40, 560 + band * 26);
+      }
+      ctx.lineTo(VIEW.width, 720);
+      ctx.lineTo(0, 720);
+      ctx.closePath();
+      ctx.fill();
+    }
     ctx.fillStyle = PALETTE.ink;
     ctx.fillRect(80, 96, 8, 96);
-    text('SIGNALFALL', 112, 168, 76, PALETTE.ink, '800');
-    text('FB8', 114, 214, 36, PALETTE.ally, '800', MONO);
-    text('A turn-based tactics campaign on a bright signal sheet.', 114, 268, 20, PALETTE.inkSoft);
-    text('Three maps. Initiative order. Priced orders. One tower, one Warden.', 114, 300, 16, PALETTE.inkSoft);
+    text('TIDELEDGER', 112, 168, 72, PALETTE.ink, '800');
+    text('TURN-BASED TACTICS · THE DROWNED COAST', 114, 210, 17, PALETTE.crew, '700', MONO);
+    text('The tide rewrites the map every round. Priced orders decide the flank.', 114, 262, 19, PALETTE.inkSoft);
+    text('85% is the lethal line: a hit there restores morale, a miss costs double.', 114, 290, 15, PALETTE.inkSoft);
     const cards = [
-      { title: 'MOVE', body: 'Click a tinted tile to walk there. Terrain costs move points; ridges cost 2.' },
-      { title: 'ORDERS', body: 'Pick an order, then a target. Each order costs command points (CP).' },
-      { title: 'HIT', body: 'The breakdown shows base, cover, flanking and status. 90% is marked.' },
+      { title: 'TIDE', body: 'Every round floods the flats by the map\'s flood lines. Shallow water costs 2 move; deep water stops all.' },
+      { title: 'ORDERS', body: 'Each order is priced in command points. Three in hand, all in the book: 56 across 14 classes.' },
+      { title: 'MORALE', body: 'Hits and kills break the other side\'s morale. A side at zero routs. Combos add damage.' },
     ];
     cards.forEach((card, index) => {
       const x = 114 + index * 356;
       ctx.fillStyle = PALETTE.panel;
-      ctx.fillRect(x, 356, 330, 122);
+      ctx.fillRect(x, 340, 330, 132);
       ctx.strokeStyle = PALETTE.line;
-      ctx.strokeRect(x + 0.5, 356.5, 329, 121);
-      text(card.title, x + 18, 386, 14, PALETTE.ally, '800', MONO);
-      wrapText(card.body, x + 18, 414, 294, 16, 13, PALETTE.inkSoft);
+      ctx.strokeRect(x + 0.5, 340.5, 329, 131);
+      text(card.title, x + 18, 370, 14, PALETTE.crew, '800', MONO);
+      wrapText(card.body, x + 18, 398, 294, 17, 13, PALETTE.inkSoft);
     });
-    text('Press Space or click to begin', 114, 540, 22, PALETTE.gold, '700');
-    text('Keys: click to move and aim · 1-4 orders · Space end turn · Esc back', 114, 576, 13, PALETTE.inkSoft);
+    text('14 classes · 56 skills · 36 tide cards · 28 relics · 28 foes · 10 bosses', 114, 524, 14, PALETTE.ink, '600', MONO);
+    text('24 maps · 18 camp events · 24 ledger stamps · 20 ranks', 114, 546, 14, PALETTE.ink, '600', MONO);
+    text('Press Space or click to begin the run', 114, 600, 20, PALETTE.gold, '700');
+    text('24 maps · 10 bosses · one ledger · the Tidelord waits at the end', 114, 630, 13, PALETTE.inkSoft);
   }
 
-  function wrapText(value, x, y, maxWidth, lineHeight, size, colour) {
-    font(size);
-    const words = value.split(' ');
-    let line = '';
-    let lineY = y;
-    for (const word of words) {
-      const test = line ? `${line} ${word}` : word;
-      if (ctx.measureText(test).width > maxWidth && line) {
-        text(line, x, lineY, size, colour);
-        line = word;
-        lineY += lineHeight;
-      } else line = test;
+  /** The campaign's map list: 24 rows, cleared ones stamped, the current one marked. */
+  function drawCampaign(ui) {
+    ctx.fillStyle = PALETTE.sheet;
+    ctx.fillRect(0, 0, VIEW.width, VIEW.height);
+    const campaign = ui.campaign;
+    text('THE LONG RUN', 64, 68, 30, PALETTE.ink, '800');
+    text('24 maps · 10 bosses · clear the flats and the ledger turns', 64, 92, 13, PALETTE.inkSoft);
+    const cols = 3;
+    const rowH = 26;
+    MAPS.forEach((map, index) => {
+      const col = index % cols;
+      const row = Math.floor(index / cols);
+      const x = 64 + col * 396;
+      const y = 126 + row * rowH;
+      const cleared = campaign?.cleared?.includes(map.id);
+      const current = campaign && index === campaign.mapIndex;
+      if (current) {
+        ctx.fillStyle = PALETTE.crewSoft;
+        ctx.fillRect(x - 8, y - 17, 376, rowH - 2);
+      }
+      text(String(index + 1).padStart(2, '0'), x, y, 11, current ? PALETTE.crew : PALETTE.inkSoft, '700', MONO);
+      text(map.name, x + 30, y, 12.5, cleared ? PALETTE.inkSoft : PALETTE.ink, cleared ? '400' : current ? '700' : '500');
+      if (map.boss) text('BOSS', x + 330, y, 9, PALETTE.deepCourt, '700', MONO);
+      if (cleared) text('✓', x + 358, y, 12, PALETTE.good, '700');
+    });
+    const score = campaign ? campaignScore(campaign) : 0;
+    const rank = rankFor(score);
+    const rung = RANKS.findIndex((entry) => entry.name === rank.name);
+    ctx.fillStyle = PALETTE.panel;
+    ctx.fillRect(64, 360, VIEW.width - 128, 64);
+    ctx.strokeStyle = PALETTE.line;
+    ctx.strokeRect(64.5, 360.5, VIEW.width - 129, 63);
+    text(`RANK ${rung + 1}/${RANKS.length} · ${rank.name}`, 80, 386, 15, PALETTE.gold, '700', MONO);
+    text(`SCORE ${score} · STAMPS ${campaign ? campaign.ledger.length : 0}/${STAMPS.length}`, 80, 408, 12, PALETTE.inkSoft, '600', MONO);
+    text('Press Space to march on', VIEW.width - 80, 396, 15, PALETTE.gold, '700', FONT, 'right');
+  }
+
+  function drawCamp(ui) {
+    ctx.fillStyle = PALETTE.sheet;
+    ctx.fillRect(0, 0, VIEW.width, VIEW.height);
+    const campaign = ui.campaign;
+    text('CAMP', 64, 68, 30, PALETTE.ink, '800');
+    if (!campaign) return;
+    text(`Salvage ${campaign.salvage} · Relics ${campaign.relics.length} · Rank ${rankFor(campaignScore(campaign)).name}`, 64, 92, 13, PALETTE.inkSoft);
+    if (campaign.campEvent) {
+      text(campaign.campEvent.name, 64, 136, 20, PALETTE.ink, '700');
+      wrapText(campaign.campEvent.text, 64, 160, 620, 18, 14, PALETTE.inkSoft);
     }
-    if (line) text(line, x, lineY, size, colour);
+    text('THE CREW', 760, 136, 12, PALETTE.inkSoft, '700', MONO);
+    campaign.crew.forEach((member, index) => {
+      const cls = CLASSES.find((entry) => entry.id === member.classId);
+      if (!cls) return;
+      const y = 162 + index * 26;
+      const hp = member.hp === null ? cls.hp : member.hp;
+      text(cls.name, 760, y, 13, PALETTE.ink, '600');
+      text(`${cls.role} · ${hp}/${cls.hp} HP`, 1000, y, 11, PALETTE.inkSoft, '500', MONO, 'right');
+    });
+    text('RELICS FOR SALE', 64, 214, 12, PALETTE.inkSoft, '700', MONO);
+    const stock = RELICS.filter((relic) => !campaign.relics.includes(relic.id)).slice(0, 6);
+    stock.forEach((relic, index) => {
+      const y = 240 + index * 34;
+      ctx.fillStyle = PALETTE.panel;
+      ctx.fillRect(64, y, 620, 30);
+      ctx.strokeStyle = PALETTE.line;
+      ctx.strokeRect(64.5, y + 0.5, 619, 29);
+      text(relic.name, 76, y + 19, 13, PALETTE.ink, '600');
+      text(relic.text, 240, y + 19, 11, PALETTE.inkSoft);
+      text(`${relic.cost} salvage`, 672 - 12, y + 19, 11, campaign.salvage >= relic.cost ? PALETTE.gold : PALETTE.inkSoft, '700', MONO, 'right');
+    });
+    text('Press 1-6 to buy · R to rest (2 salvage) · Space to march on', 64, 640, 15, PALETTE.gold, '700');
+    text('The crew heals fully when the camp event is a rest; wounds otherwise carry into the next map.', 64, 664, 11, PALETTE.inkSoft);
   }
 
   function drawPanels(state, ui, screen) {
     if (screen === SCREEN_BATTLE) return;
     ctx.fillStyle = 'rgba(34, 36, 44, 0.35)';
     ctx.fillRect(0, 0, VIEW.width, VIEW.height);
-    const w = 620;
-    const h = 300;
+    const w = screen === SCREEN_WON ? 760 : 620;
+    const h = screen === SCREEN_WON ? 400 : 280;
     const x = (VIEW.width - w) / 2;
     const y = (VIEW.height - h) / 2;
     ctx.fillStyle = PALETTE.panel;
@@ -499,24 +615,45 @@ export function createRenderer(canvas) {
     ctx.strokeStyle = PALETTE.ink;
     ctx.lineWidth = 2;
     ctx.strokeRect(x, y, w, h);
-    if (screen === SCREEN_BRIEF) {
-      text(state.map.name, x + 32, y + 56, 30, PALETTE.ink, '800');
-      text(state.map.subtitle, x + 32, y + 84, 14, PALETTE.inkSoft);
-      text(`Objective: ${state.map.objective}`, x + 32, y + 124, 15, PALETTE.ink);
-      const allies = state.units.filter((unit) => unit.side === 'ally').length;
-      const enemies = state.units.filter((unit) => unit.side === 'enemy').length;
-      text(`Squad ${allies} · Enemy force ${enemies}`, x + 32, y + 152, 14, PALETTE.inkSoft);
-      text(`Orders point: ${state.cp}`, x + 32, y + 180, 14, PALETTE.inkSoft);
-      text('Press Space or click to deploy', x + 32, y + 248, 18, PALETTE.gold, '700');
-    } else if (screen === SCREEN_WON) {
-      text('FIELD CLEAR', x + 32, y + 64, 34, PALETTE.good, '800');
-      text(`${state.map.name} is held.`, x + 32, y + 96, 16, PALETTE.inkSoft);
-      text(state.round === 1 ? 'One round.' : `${state.round} rounds.`, x + 32, y + 124, 14, PALETTE.inkSoft);
-      text('Press Space or click for the next map', x + 32, y + 248, 18, PALETTE.gold, '700');
+    if (screen === SCREEN_WON) {
+      text('FIELD HELD', x + 32, y + 56, 34, PALETTE.good, '800');
+      text(`${state.map.name} is cleared. The ledger turns.`, x + 32, y + 84, 15, PALETTE.inkSoft);
+      const campaign = ui.campaign;
+      const stamps = campaign ? campaign.ledger.map((id) => STAMPS.find((stamp) => stamp.id === id)).filter(Boolean) : [];
+      text(`STAMPS ${stamps.length}`, x + 32, y + 122, 13, PALETTE.ink, '700', MONO);
+      stamps.slice(-6).forEach((stamp, index) => {
+        const col = index % 2;
+        const row = Math.floor(index / 2);
+        const sx = x + 32 + col * 350;
+        const sy = y + 150 + row * 42;
+        ctx.strokeStyle = PALETTE.gold;
+        ctx.lineWidth = 2;
+        ctx.strokeRect(sx, sy - 14, 330, 32);
+        text(stamp.name, sx + 10, sy + 6, 12, PALETTE.ink, '700');
+        text(stamp.text, sx + 10, sy + 18, 9, PALETTE.inkSoft);
+      });
+      const score = campaign ? campaignScore(campaign) : 0;
+      const rank = rankFor(score);
+      const rung = RANKS.findIndex((entry) => entry.name === rank.name);
+      const next = RANKS[rung + 1];
+      // The run's figures, and how far the score reaches to the next rung.
+      const stats = campaign
+        ? `Kills ${campaign.stats.kills} · Best combo ${campaign.stats.bestCombo} · Lethal hits ${campaign.stats.lethalHits} · Salvage ${campaign.salvage}`
+        : '';
+      text(stats, x + 32, y + 258, 12, PALETTE.ink, '600', MONO);
+      const span = next ? next.at - rank.at : 1;
+      const into = next ? Math.min(1, (score - rank.at) / span) : 1;
+      ctx.fillStyle = PALETTE.line;
+      ctx.fillRect(x + 32, y + 276, w - 64, 8);
+      ctx.fillStyle = PALETTE.gold;
+      ctx.fillRect(x + 32, y + 276, (w - 64) * into, 8);
+      text(next ? `${next.name} at ${next.at}` : 'The last rung', x + w - 32, y + 298, 10, PALETTE.inkSoft, '600', MONO, 'right');
+      text(`RANK ${rung + 1}/${RANKS.length} · ${rank.name} · SCORE ${score}`, x + 32, y + h - 62, 14, PALETTE.gold, '700', MONO);
+      text('Press Space or click to march on', x + 32, y + h - 28, 16, PALETTE.gold, '700');
     } else if (screen === SCREEN_LOST) {
-      text('SIGNAL LOST', x + 32, y + 64, 34, PALETTE.bad, '800');
-      text('The squad is down. The tower keeps its warden.', x + 32, y + 96, 16, PALETTE.inkSoft);
-      text('Press Space or click to retry this map', x + 32, y + 248, 18, PALETTE.gold, '700');
+      text('THE TIDE TAKES IT', x + 32, y + 64, 32, PALETTE.bad, '800');
+      text('The crew is routed. The court holds the flats.', x + 32, y + 96, 15, PALETTE.inkSoft);
+      text('Press Space or click to retry this map', x + 32, y + 228, 17, PALETTE.gold, '700');
     }
   }
 
@@ -532,12 +669,21 @@ export function createRenderer(canvas) {
       drawTitle(ui);
       return;
     }
+    if (screen === SCREEN_CAMPAIGN) {
+      drawCampaign(ui);
+      return;
+    }
+    if (screen === SCREEN_CAMP) {
+      drawCamp(ui);
+      return;
+    }
     ctx.fillStyle = PALETTE.sheet;
     ctx.fillRect(HUD.width, 0, VIEW.width - HUD.width, VIEW.height);
     drawStrip(state, ui);
     drawBoard(state);
     drawReach(state, ui);
     drawAim(state, ui);
+    drawTelegraph(state);
     for (const unit of state.units) if (unit.hp > 0) drawUnit(unit, ui);
     drawFx(ui);
     ui.hud.draw(ctx, state, ui);
@@ -546,5 +692,5 @@ export function createRenderer(canvas) {
 
   resize();
   window.addEventListener('resize', resize);
-  return { draw, resize };
+  return { draw, resize, view };
 }

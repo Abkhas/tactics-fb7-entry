@@ -1,163 +1,169 @@
-// The screenshot scenes behind ?shot=NAME. Each one plays the real rules forward from a fresh
-// battle (an ally autopilot picks orders by the same legality checks a player's clicks use, and
-// the enemies use their own AI), then leaves the UI in a state worth photographing: a reach
-// overlay, an aimed order with its HIT breakdown, a boss phase. The same seed always gives the
-// same frame.
+// The four shots: scripted battles with the player's choices made for it, so each one reaches a
+// known moment (a full priced-orders aim, a boss telegraph, the victory ledger) and renders it
+// the same way every time. tooling/make-shots.mjs opens the page with ?shot=<id> and captures it.
 
-import { SCREEN_BATTLE, SCREEN_BRIEF, SCREEN_LOST, SCREEN_TITLE, SCREEN_WON } from './render.js';
-import { startBattle } from './campaign.js';
-import { ABILITY } from './abilities.js';
-import { abilityTargets, activeUnit, applyAbility, applyMove, endUnitTurn, enemyTurn, moveTiles, occupied, unitAt } from './battle.js';
-import { coverAt, findPath } from './grid.js';
-import { hitBreakdown } from './combat.js';
+import { abilityTargets, beginTurn, createBattle, planTelegraph, pushLog, unitAt } from './battle.js';
+import { createRandom } from './random.js';
+import { MAPS } from './maps.js';
+import { createCampaign } from './campaign.js';
 
-const SCENES = {
-  title: { map: 'outskirts', seed: 7, play: 0, screen: SCREEN_TITLE },
-  brief: { map: 'outskirts', seed: 7, play: 0, screen: SCREEN_BRIEF },
-  play: { map: 'outskirts', seed: 7, play: 12, screen: SCREEN_BATTLE, aim: true },
-  tower: { map: 'tower', seed: 11, play: 16, screen: SCREEN_BATTLE, aim: true },
-  won: { map: 'outskirts', seed: 7, play: 400, screen: SCREEN_WON },
-  lost: { map: 'tower', seed: 3, play: 400, screen: SCREEN_LOST },
-};
-
-const average = (range) => (range[0] + range[1]) / 2;
-
-/** How good one order on one target is: expected damage, plus a bonus for a kill or a finish. */
-function shotScore(state, unit, abilityId, tile, target) {
-  if (state.cp < ABILITY[abilityId].cost) return -1;
-  const breakdown = hitBreakdown(state, unit, target, abilityId);
-  const expected = average(unit.damage) * Math.min(1, breakdown.total / 100);
-  const kill = target.hp <= expected ? 50 : 0;
-  const finish = target.hp <= target.maxHp * 0.4 ? 12 : 0;
-  return expected + kill + finish + breakdown.total / 50;
-}
-
-/** The best attacking order this unit could use from where it stands, or null. */
-function bestAttack(state, unit) {
-  let best = null;
-  for (const id of unit.abilities) {
-    if (ABILITY[id].kind !== 'attack') continue;
-    for (const tile of abilityTargets(state, unit, id)) {
-      const target = unitAt(state, tile.x, tile.y);
-      if (!target || target.side === unit.side) continue;
-      const score = shotScore(state, unit, id, tile, target);
-      if (score > 0 && (!best || score > best.score)) best = { id, tile, score };
+/** Put `unit` on a free, walkable tile `reach` away from `foe`, straight if the order needs a line. */
+function placeNear(state, unit, foe, reach, straightOnly) {
+  const spots = [];
+  for (let y = 0; y < state.grid.height; y += 1) {
+    for (let x = 0; x < state.grid.cols; x += 1) {
+      const d = Math.abs(x - foe.x) + Math.abs(y - foe.y);
+      if (d !== reach) continue;
+      if (state.grid.rows[y][x] === 'v' || state.grid.rows[y][x] === 'd') continue;
+      if (unitAt(state, x, y)) continue;
+      const straight = x === foe.x || y === foe.y;
+      if (straightOnly && !straight) continue;
+      spots.push({ x, y, straight });
     }
   }
-  return best;
+  const spot = spots.find((entry) => entry.straight) ?? spots[0];
+  if (!spot) return false;
+  unit.x = spot.x;
+  unit.y = spot.y;
+  return true;
 }
 
-/** A greedy ally autopilot: heal, guard when hurt, shoot, or walk to a spot that can shoot. */
-function autopilot(state) {
-  const unit = activeUnit(state);
-  if (!unit) return;
-
-  const heal = unit.abilities.find((id) => ABILITY[id].kind === 'heal');
-  if (heal) {
-    const hurt = abilityTargets(state, unit, heal)
-      .map((tile) => unitAt(state, tile.x, tile.y))
-      .filter((friend) => friend && friend.side === unit.side && friend.hp < friend.maxHp * 0.6)
-      .sort((a, b) => a.hp - b.hp)[0];
-    if (hurt) {
-      applyAbility(state, unit, heal, { x: hurt.x, y: hurt.y });
-      return;
-    }
+/** Put `helper` on the far side of `foe` from `unit` (a pincer), if the shore allows. */
+function pincer(state, helper, unit, foe) {
+  for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+    const x = foe.x + dx;
+    const y = foe.y + dy;
+    if (!state.grid.rows[y] || state.grid.rows[y][x] === undefined) continue;
+    if (state.grid.rows[y][x] === 'v' || state.grid.rows[y][x] === 'd') continue;
+    if (unitAt(state, x, y)) continue;
+    const ax = Math.sign(foe.x - unit.x) * Math.sign(foe.x - x);
+    const ay = Math.sign(foe.y - unit.y) * Math.sign(foe.y - y);
+    if (!(ax < 0 || ay < 0)) continue;
+    helper.x = x;
+    helper.y = y;
+    return true;
   }
-  if (unit.hp < unit.maxHp * 0.3 && unit.abilities.includes('guard')) {
-    applyAbility(state, unit, 'guard', { x: unit.x, y: unit.y });
-    return;
-  }
-
-  const direct = bestAttack(state, unit);
-  if (direct) {
-    applyAbility(state, unit, direct.id, direct.tile);
-    return;
-  }
-
-  // Walk to the best shooting spot: the strongest shot, cover preferred, cheap terrain first.
-  const tiles = moveTiles(state, unit);
-  let spot = null;
-  for (const tile of tiles.values()) {
-    const probe = { ...unit, x: tile.x, y: tile.y };
-    const shot = bestAttack(state, probe);
-    if (!shot) continue;
-    const score = shot.score + (coverAt(state.grid, tile.x, tile.y) > 0 ? 4 : 0) - tile.cost * 0.3;
-    if (!spot || score > spot.score) spot = { tile, shot, score };
-  }
-  if (spot) {
-    applyMove(state, unit, findPath(state.grid, unit, spot.tile, occupied(state)) ?? [], tiles);
-    applyAbility(state, unit, spot.shot.id, spot.shot.tile);
-    return;
-  }
-
-  // Nothing to shoot from anywhere: close in on the nearest enemy, keeping to cover.
-  const foes = state.units.filter((other) => other.side === 'enemy' && other.hp > 0);
-  if (foes.length === 0) return;
-  const nearest = foes.sort((a, b) => Math.abs(a.x - unit.x) + Math.abs(a.y - unit.y) - (Math.abs(b.x - unit.x) + Math.abs(b.y - unit.y)))[0];
-  let best = null;
-  for (const tile of tiles.values()) {
-    const d = Math.abs(tile.x - nearest.x) + Math.abs(tile.y - nearest.y);
-    const score = -d + (coverAt(state.grid, tile.x, tile.y) > 0 ? 0.5 : 0);
-    if (!best || score > best.score) best = { tile, score };
-  }
-  if (best) applyMove(state, unit, findPath(state.grid, unit, best.tile, occupied(state)) ?? [], tiles);
+  return false;
 }
 
-/** One active unit's turn, played by the autopilot (allies) or the enemy AI. */
-function playTurn(state) {
-  const unit = activeUnit(state);
-  if (!unit || state.status !== 'active') return;
-  if (unit.side === 'ally') autopilot(state);
-  else {
-    const plan = enemyTurn(state, unit);
-    if (plan) {
-      if (plan.move) applyMove(state, unit, plan.move.path, plan.move.tiles);
-      if (plan.ability && plan.target) applyAbility(state, unit, plan.ability, plan.target);
-    }
-  }
-  if (state.status === 'active') endUnitTurn(state);
+export const SHOTS = [
+  {
+    id: 'title',
+    name: 'Title',
+    screen: 'title',
+    caption: 'TIDELEDGER: a turn-based tactics campaign on the drowned coast.',
+  },
+  {
+    id: 'battle',
+    name: 'Battle',
+    screen: 'battle',
+    mapId: 'mudflat-mile',
+    caption: 'Aimed order: the HIT breakdown, the 85 lethal line, DMG and KILL, three priced orders.',
+    setup(state) {
+      const unit = state.units.find((entry) => entry.side === 'ally' && entry.type === 'tidewarden');
+      const target = state.units.find((entry) => entry.side === 'enemy' && entry.type === 'harrower') ?? state.units.find((entry) => entry.side === 'enemy');
+      if (!unit || !target) return null;
+      state.round = 3;
+      state.order = [unit.id, ...state.order.filter((id) => id !== unit.id)];
+      state.active = 0;
+      beginTurn(state);
+      state.combo = 2;
+      state.morale.ally = 4;
+      // Put the warband's skirmisher behind the ruins so the breakdown shows cover as well.
+      let coverSpot = null;
+      for (let y = 0; y < state.grid.height && !coverSpot; y += 1) {
+        for (let x = 0; x < state.grid.cols && !coverSpot; x += 1) {
+          if (!'ch'.includes(state.grid.rows[y][x]) || unitAt(state, x, y)) continue;
+          if (Math.abs(x - target.x) + Math.abs(y - target.y) > 4) continue;
+          coverSpot = { x, y };
+        }
+      }
+      if (coverSpot) {
+        target.x = coverSpot.x;
+        target.y = coverSpot.y;
+      }
+      placeNear(state, unit, target, 2, true);
+      const scout = state.units.find((entry) => entry.side === 'ally' && entry.type === 'reefscout');
+      if (scout) {
+        pincer(state, scout, unit, target);
+        target.marked = true;
+      }
+      target.hp = Math.min(target.hp, 9);
+      pushLog(state, 'Splashcaller hexes the mender.', 'bad');
+      pushLog(state, 'Reefscout slips round the Harrower.', 'good');
+      pushLog(state, 'The tide falls; the crew holds.', 'info');
+      const legal = abilityTargets(state, unit, 'reefbreak').some((tile) => tile.x === target.x && tile.y === target.y);
+      return { unit, abilityId: 'reefbreak', aim: legal ? { x: target.x, y: target.y } : null };
+    },
+  },
+  {
+    id: 'boss',
+    name: 'Boss telegraph',
+    screen: 'battle',
+    mapId: 'salt-gate',
+    caption: 'The boss telegraph footer: the Brine Herald names its next order, tile and damage band.',
+    setup(state) {
+      const boss = state.units.find((entry) => entry.boss);
+      if (!boss) return null;
+      state.round = 2;
+      state.order = [boss.id, ...state.order.filter((id) => id !== boss.id)];
+      state.active = 0;
+      beginTurn(state);
+      state.telegraph = planTelegraph(state, boss);
+      const unit = state.units.find((entry) => entry.side === 'ally' && entry.type === 'tidewarden');
+      const prey = state.units.find((entry) => entry.side === 'enemy' && !entry.boss);
+      let aim = null;
+      if (unit && prey) {
+        placeNear(state, unit, prey, 1, false);
+        const legal = abilityTargets(state, unit, 'undertow').some((tile) => tile.x === prey.x && tile.y === prey.y);
+        if (legal) aim = { x: prey.x, y: prey.y };
+      }
+      return { unit, abilityId: aim ? 'undertow' : null, aim, bossTurn: true };
+    },
+  },
+  {
+    id: 'victory',
+    name: 'Victory',
+    screen: 'won',
+    mapId: 'mudflat-mile',
+    caption: 'Victory: the ledger turns, the rank rung and the stamps earned are read out.',
+    setup(state) {
+      for (const unit of state.units) if (unit.side === 'enemy') unit.hp = 0;
+      state.order = state.order.filter((id) => state.units.some((unit) => unit.id === id && unit.hp > 0));
+      state.stats.kills = 3;
+      state.bestCombo = 3;
+      state.status = 'won';
+      const campaign = createCampaign(createRandom(7));
+      campaign.cleared = [MAPS[0].id];
+      campaign.stats.kills = 3;
+      campaign.stats.bestCombo = 3;
+      campaign.stats.lethalHits = 2;
+      campaign.salvage = 6;
+      campaign.ledger = ['first-blood', 'first-clear', 'combo-3', 'lethal'];
+      return { unit: state.units.find((entry) => entry.side === 'ally'), campaign };
+    },
+  },
+];
+
+export function shotById(id) {
+  return SHOTS.find((shot) => shot.id === id) ?? SHOTS[0];
 }
 
-/** Advance a battle `turns` active-unit turns with the autopilot on both sides. */
-export function fastForward(state, turns) {
-  for (let turn = 0; turn < turns && state.status === 'active'; turn += 1) playTurn(state);
-}
-
-/** The aimed shot for the active ally: the order with the most targets, at the weakest one. */
-function pickAim(state) {
-  const unit = activeUnit(state);
-  if (!unit || unit.side !== 'ally') return null;
-  let best = null;
-  for (const id of unit.abilities) {
-    const targets = abilityTargets(state, unit, id);
-    const foes = targets
-      .map((tile) => unitAt(state, tile.x, tile.y))
-      .filter((target) => target && target.side !== unit.side)
-      .sort((a, b) => a.hp - b.hp);
-    if (foes.length > 0 && (!best || foes.length > best.count)) best = { abilityId: id, aim: { x: foes[0].x, y: foes[0].y }, count: foes.length };
-  }
-  return best;
-}
-
-/** Stage the named scene and return what main.js needs to paint it. */
-export function stageShot(name, seed) {
-  const scene = SCENES[name] ?? SCENES.play;
-  const { battle } = startBattle(scene.map, seed ?? scene.seed);
-  fastForward(battle, scene.play);
-  let aim = null;
-  if (scene.aim) {
-    // Play on until an ally's turn has an aimed shot worth showing (at most a few rounds).
-    for (let tries = 0; tries < 40 && battle.status === 'active'; tries += 1) {
-      aim = pickAim(battle);
-      if (aim) break;
-      playTurn(battle);
-    }
-  }
-  return {
-    battle,
-    screen: battle.status === 'won' ? SCREEN_WON : battle.status === 'lost' ? SCREEN_LOST : scene.screen,
-    unit: activeUnit(battle),
-    abilityId: aim ? aim.abilityId : null,
-    aim: aim ? aim.aim : null,
+/** Build and play the scripted battle for a shot. Returns { state, ui } ready to draw. */
+export function stageShot(shot) {
+  if (!shot.mapId) return { state: null, ui: {} };
+  const map = MAPS.find((entry) => entry.id === shot.mapId) ?? MAPS[0];
+  const state = createBattle(map, createRandom(map.tideSeed));
+  const scripted = shot.setup ? shot.setup(state) : null;
+  const unit = scripted?.unit ?? state.units.find((entry) => entry.side === 'ally');
+  const ui = {
+    activeUnit: unit ?? null,
+    abilityId: scripted?.abilityId ?? null,
+    aim: scripted?.aim ?? null,
+    path: [],
+    moving: false,
+    pops: [],
+    campaign: scripted?.campaign ?? null,
   };
+  return { state, ui };
 }

@@ -1,289 +1,288 @@
-// Boot, screens and input: title → briefing → battle → result, map after map, until the Null
-// Warden falls. Turns are discrete, so the loop only advances floating text and paints; the
-// battle itself advances one action at a time in battle.js.
-//
-// ?shot=NAME stages a screenshot scene instead of running the loop (shots.js), paints it twice
-// and sets window.__shotReady for the headless capture. ?seed=N replays a battle exactly.
+// The interactive shell: screens (title, campaign, camp, battle, won, lost), input (click a
+// tile to move or aim, keys 1-3 for orders, Space to end a turn, Esc to cancel), the court's
+// turns played on a timer, and the campaign loop between maps. Drawing is render.js; this file
+// only decides what happens next.
 
-import { createRenderer, SCREEN_BATTLE, SCREEN_BRIEF, SCREEN_LOST, SCREEN_TITLE, SCREEN_WON, tileAtPoint } from './render.js';
+import { createRenderer, SCREEN_BATTLE, SCREEN_CAMP, SCREEN_CAMPAIGN, SCREEN_LOST, SCREEN_TITLE, SCREEN_WON, tileAtPoint } from './render.js';
 import { createHud } from './hud.js';
-import { createInput } from './input.js';
-import { MAPS } from './maps.js';
-import { nextMapId, startBattle } from './campaign.js';
 import {
-  abilityTargets,
   activeUnit,
   applyAbility,
   applyMove,
   beginTurn,
+  createBattle,
   endUnitTurn,
   enemyTurn,
   moveTiles,
   occupied,
-  unitAt,
+  pushLog,
 } from './battle.js';
-import { findPath, tileKey } from './grid.js';
-import { stageShot } from './shots.js';
-
-const params = new URLSearchParams(window.location.search);
-const shotName = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : 7;
+import { createCampaign, currentMap, recordBattle, buyRelic, restCrew, applyRelicsToBattle } from './campaign.js';
+import { RELICS } from './ledger.js';
+import { createRandom } from './random.js';
+import { findPath } from './grid.js';
 
 const canvas = document.getElementById('game');
-const status = document.getElementById('status');
 const renderer = createRenderer(canvas);
 const hud = createHud();
 
-const ui = { hud, activeUnit: null, abilityId: null, aim: null, hover: null, path: null, pops: [], campaignDone: false };
+const game = {
+  screen: SCREEN_TITLE,
+  campaign: null,
+  state: null,
+  abilityId: null,
+  aim: null,
+  path: [],
+  moving: false,
+  pops: [],
+  pending: null,
+  pause: 0,
+  recorded: false,
+};
 
-let state = null;
-let screen = SCREEN_TITLE;
-let mapId = MAPS[0].id;
+const ui = {
+  hud,
+  activeUnit: null,
+  abilityId: null,
+  aim: null,
+  path: [],
+  moving: false,
+  pops: [],
+  campaign: null,
+};
 
-function announce(message) {
-  status.textContent = message;
+function startRun() {
+  game.campaign = createCampaign(createRandom(Date.now() % 100000));
+  game.screen = SCREEN_CAMPAIGN;
 }
 
-function spawnPops(results) {
-  for (const result of results ?? []) {
-    ui.pops.push({ x: result.x, y: result.y, amount: result.amount, hit: result.hit, heal: result.heal, life: 0.9 });
+function startBattle() {
+  const map = currentMap(game.campaign);
+  game.state = createBattle(map, createRandom(map.tideSeed + game.campaign.mapIndex * 31), game.campaign.crew);
+  applyRelicsToBattle(game.campaign, game.state);
+  for (const member of game.campaign.crew) {
+    const unit = game.state.units.find((entry) => entry.side === 'ally' && entry.type === member.classId);
+    if (unit && member.hp) unit.hp = Math.min(unit.maxHp, member.hp);
   }
+  game.abilityId = null;
+  game.aim = null;
+  game.path = [];
+  game.pops = [];
+  game.pending = null;
+  game.pause = 0.2;
+  game.recorded = false;
+  game.screen = SCREEN_BATTLE;
+  beginTurn(game.state);
+  scheduleCourt();
 }
 
-function syncUi() {
-  ui.activeUnit = activeUnit(state);
-  if (!ui.activeUnit) return;
-  if (ui.abilityId && !ui.activeUnit.abilities.includes(ui.abilityId)) {
-    ui.abilityId = null;
-    ui.aim = null;
+function scheduleCourt() {
+  const state = game.state;
+  if (!state || state.status !== 'active') return;
+  const unit = activeUnit(state);
+  if (!unit || unit.side !== 'enemy') return;
+  game.pending = { unit, timer: 0.55, plan: null, stage: 'plan' };
+}
+
+function runCourt(dt) {
+  if (!game.pending || !game.state) return;
+  const pending = game.pending;
+  pending.timer -= dt;
+  if (pending.timer > 0) return;
+  const state = game.state;
+  if (state.status !== 'active') {
+    game.pending = null;
+    return;
   }
-}
-
-function startMap(id) {
-  state = startBattle(id, seed).battle;
-  mapId = id;
-  ui.abilityId = null;
-  ui.aim = null;
-  ui.path = null;
-  ui.pops = [];
-  ui.campaignDone = false;
-  syncUi();
-  screen = SCREEN_BRIEF;
-}
-
-/** Let the enemy units act until an ally's turn comes up (or the battle ends). */
-function settle() {
-  let guard = 0;
-  while (state.status === 'active' && guard < 60) {
-    const unit = activeUnit(state);
-    if (!unit) {
-      endUnitTurn(state);
-      guard += 1;
-      continue;
+  if (pending.stage === 'plan') {
+    const plan = enemyTurn(state, pending.unit);
+    pending.plan = plan;
+    pending.stage = 'act';
+    pending.timer = 0.35;
+    if (plan?.move && plan.move.path.length > 0) {
+      applyMove(state, pending.unit, plan.move.path, plan.move.tiles);
     }
-    if (unit.side === 'ally') break;
-    const plan = enemyTurn(state, unit);
-    if (plan) {
-      if (plan.move) applyMove(state, unit, plan.move.path, plan.move.tiles);
-      if (plan.ability && plan.target) spawnPops(applyAbility(state, unit, plan.ability, plan.target));
-    }
-    if (state.status !== 'active') break;
-    endUnitTurn(state);
-    guard += 1;
+    return;
   }
-  syncUi();
-  checkScreen();
+  const plan = pending.plan;
+  if (plan?.ability && plan.target) {
+    const results = applyAbility(state, pending.unit, plan.ability, plan.target);
+    if (results) popResults(results);
+  }
+  endUnitTurn(state);
+  game.pending = null;
+  if (state.status === 'active') {
+    if (activeUnit(state)?.side === 'enemy') scheduleCourt();
+    else game.pause = 0.15;
+  } else finishBattle();
 }
 
-function checkScreen() {
-  if (state.status === 'won') {
-    screen = SCREEN_WON;
-    ui.campaignDone = nextMapId(mapId) === null;
-    announce(ui.campaignDone ? 'Campaign complete. The Warden is silent.' : 'Map complete.');
-  } else if (state.status === 'lost') {
-    screen = SCREEN_LOST;
-    announce('Squad lost.');
+function finishBattle() {
+  if (game.recorded) return;
+  game.recorded = true;
+  const state = game.state;
+  for (const unit of state.units) {
+    if (unit.side !== 'ally') continue;
+    const member = game.campaign.crew.find((entry) => entry.classId === unit.type);
+    if (member) member.hp = unit.hp > 0 ? unit.hp : null;
+  }
+  recordBattle(game.campaign, state);
+  game.screen = state.status === 'won' ? SCREEN_WON : SCREEN_LOST;
+}
+
+function popResults(results) {
+  for (const result of results) {
+    game.pops.push({ x: result.x, y: result.y, amount: result.amount, hit: result.hit && !result.heal, heal: Boolean(result.heal), life: 1 });
   }
 }
 
-function beginBattle() {
-  screen = SCREEN_BATTLE;
-  beginTurn(state);
-  settle();
+function retryMap() {
+  const campaign = game.campaign;
+  campaign.lost = false;
+  startBattle();
+}
+
+function advance() {
+  switch (game.screen) {
+    case SCREEN_TITLE:
+      startRun();
+      break;
+    case SCREEN_CAMPAIGN:
+    case SCREEN_CAMP:
+      startBattle();
+      break;
+    case SCREEN_WON:
+      game.screen = SCREEN_CAMPAIGN;
+      break;
+    case SCREEN_LOST:
+      retryMap();
+      break;
+    default:
+      break;
+  }
 }
 
 function endTurn() {
-  if (!ui.activeUnit || ui.activeUnit.side !== 'ally') return;
+  const state = game.state;
+  if (!state || state.status !== 'active') return;
+  const unit = activeUnit(state);
+  if (!unit || unit.side !== 'ally') return;
+  game.abilityId = null;
+  game.aim = null;
+  game.path = [];
   endUnitTurn(state);
-  syncUi();
-  settle();
+  if (state.status !== 'active') finishBattle();
+  else if (activeUnit(state)?.side === 'enemy') scheduleCourt();
 }
 
-function retry() {
-  startMap(mapId);
-  announce('Map restarted.');
-}
-
-function afterWin() {
-  if (ui.campaignDone) {
-    mapId = MAPS[0].id;
-    startMap(mapId);
-    screen = SCREEN_TITLE;
-    return;
-  }
-  startMap(nextMapId(mapId));
-}
-
-function handleKey(key) {
-  if (screen === SCREEN_TITLE) {
-    if (key === ' ' || key === 'Enter') screen = SCREEN_BRIEF;
-    return;
-  }
-  if (screen === SCREEN_BRIEF) {
-    if (key === ' ' || key === 'Enter') beginBattle();
-    return;
-  }
-  if (screen === SCREEN_WON) {
-    if (key === ' ' || key === 'Enter') afterWin();
-    return;
-  }
-  if (screen === SCREEN_LOST) {
-    if (key === ' ' || key === 'Enter' || key === 'r') retry();
-    return;
-  }
-  const unit = ui.activeUnit;
-  if (!unit || unit.side !== 'ally') return;
-  if (key === 'Escape') {
-    ui.abilityId = null;
-    ui.aim = null;
-  } else if (key === ' ') {
-    if (ui.abilityId) {
-      ui.abilityId = null;
-      ui.aim = null;
-    } else endTurn();
-  } else if (key === 'r') {
-    retry();
-  } else {
-    const index = Number(key) - 1;
-    if (index >= 0 && index < unit.abilities.length) {
-      const id = unit.abilities[index];
-      ui.abilityId = ui.abilityId === id ? null : id;
-      ui.aim = null;
-    }
-  }
-}
-
-function handleClick(point) {
-  if (screen === SCREEN_TITLE) {
-    screen = SCREEN_BRIEF;
-    return;
-  }
-  if (screen === SCREEN_BRIEF) {
-    beginBattle();
-    return;
-  }
-  if (screen === SCREEN_WON) {
-    afterWin();
-    return;
-  }
-  if (screen === SCREEN_LOST) {
-    retry();
-    return;
-  }
-  const tile = tileAtPoint(point.x, point.y);
-  if (!tile) return;
-  const unit = ui.activeUnit;
+function clickTile(tile) {
+  const state = game.state;
+  if (!state || state.status !== 'active') return;
+  const unit = activeUnit(state);
   if (!unit || unit.side !== 'ally') return;
 
-  if (ui.abilityId) {
-    const legal = abilityTargets(state, unit, ui.abilityId).some((spot) => spot.x === tile.x && spot.y === tile.y);
-    if (legal) {
-      spawnPops(applyAbility(state, unit, ui.abilityId, tile));
-      ui.abilityId = null;
-      ui.aim = null;
-      endTurn();
-    } else if (tile.x === unit.x && tile.y === unit.y) {
-      ui.abilityId = null;
-      ui.aim = null;
-    }
-    return;
-  }
-
-  const clicked = unitAt(state, tile.x, tile.y);
-  if (clicked && clicked.side === 'enemy') {
-    for (const id of unit.abilities) {
-      const legal = abilityTargets(state, unit, id).some((spot) => spot.x === tile.x && spot.y === tile.y);
-      if (legal) {
-        ui.abilityId = id;
-        ui.aim = tile;
-        return;
-      }
+  if (game.abilityId) {
+    game.aim = tile;
+    const results = applyAbility(state, unit, game.abilityId, tile);
+    if (results) {
+      popResults(results);
+      game.abilityId = null;
+      game.aim = null;
+      if (state.status !== 'active') finishBattle();
     }
     return;
   }
 
   const tiles = moveTiles(state, unit);
-  if (tiles.has(tileKey(tile.x, tile.y))) {
+  const key = `${tile.x},${tile.y}`;
+  if (tiles.has(key)) {
     const path = findPath(state.grid, unit, tile, occupied(state)) ?? [];
-    applyMove(state, unit, path, tiles);
-    ui.path = null;
-    syncUi();
+    const moved = applyMove(state, unit, path, tiles);
+    if (moved > 0) pushLog(state, `${unit.name} moves ${moved}.`, 'info');
   }
 }
 
-function handleHover(point) {
-  const tile = tileAtPoint(point.x, point.y);
-  ui.hover = tile;
-  if (!tile) {
-    ui.aim = null;
-    ui.path = null;
+function selectAbility(index) {
+  const state = game.state;
+  if (!state || state.status !== 'active') return;
+  const unit = activeUnit(state);
+  if (!unit || unit.side !== 'ally') return;
+  const id = unit.abilities[index];
+  if (!id) return;
+  game.abilityId = game.abilityId === id ? null : id;
+  game.aim = null;
+}
+
+// ---- input ----
+
+canvas.addEventListener('click', (event) => {
+  const rect = canvas.getBoundingClientRect();
+  const ratio = canvas.width / rect.width;
+  const px = ((event.clientX - rect.left) * ratio - renderer.view.x) / renderer.view.scale;
+  const py = ((event.clientY - rect.top) * ratio - renderer.view.y) / renderer.view.scale;
+  if (game.screen === SCREEN_TITLE || game.screen === SCREEN_CAMPAIGN || game.screen === SCREEN_CAMP || game.screen === SCREEN_WON || game.screen === SCREEN_LOST) {
+    advance();
     return;
   }
-  const unit = ui.activeUnit;
-  if (!unit || unit.side !== 'ally') return;
-  if (ui.abilityId) {
-    const legal = abilityTargets(state, unit, ui.abilityId).some((spot) => spot.x === tile.x && spot.y === tile.y);
-    ui.aim = legal ? tile : null;
-  } else {
-    const tiles = moveTiles(state, unit);
-    ui.path = tiles.has(tileKey(tile.x, tile.y)) ? findPath(state.grid, unit, tile, occupied(state)) ?? [] : null;
-  }
-}
+  const tile = tileAtPoint(px, py);
+  if (tile) clickTile(tile);
+});
 
-function processEvents() {
-  for (const event of input.take()) {
-    if (event.type === 'click') handleClick(event);
-    else if (event.type === 'hover') handleHover(event);
-    else if (event.type === 'key') handleKey(event.key);
+window.addEventListener('keydown', (event) => {
+  if (event.key === ' ') {
+    event.preventDefault();
+    if (game.screen === SCREEN_BATTLE) endTurn();
+    else advance();
+    return;
   }
-}
-
-const input = createInput(canvas);
-
-if (shotName) {
-  const scene = stageShot(shotName, seed);
-  state = scene.battle;
-  screen = scene.screen;
-  ui.activeUnit = scene.unit ?? activeUnit(state);
-  ui.abilityId = scene.abilityId ?? null;
-  ui.aim = scene.aim ?? null;
-  renderer.draw(state, ui, screen);
-  window.__shotReady = true;
-} else {
-  startMap(MAPS[0].id);
-  screen = SCREEN_TITLE;
-  announce('SIGNALFALL. Press Space or click to begin.');
-  let last = performance.now();
-  function frame(now) {
-    requestAnimationFrame(frame);
-    const dt = Math.min(0.1, (now - last) / 1000);
-    last = now;
-    processEvents();
-    for (const pop of ui.pops) pop.life -= dt;
-    ui.pops = ui.pops.filter((pop) => pop.life > 0);
-    for (const unit of state.units) unit.flash = Math.max(0, unit.flash - dt);
-    renderer.draw(state, ui, screen);
+  if (event.key === 'Escape') {
+    game.abilityId = null;
+    game.aim = null;
+    return;
   }
+  if (game.screen === SCREEN_BATTLE && ['1', '2', '3', '4'].includes(event.key)) {
+    selectAbility(Number(event.key) - 1);
+    return;
+  }
+  if (game.screen === SCREEN_CAMP && game.campaign) {
+    if (event.key === 'r' || event.key === 'R') {
+      restCrew(game.campaign);
+      return;
+    }
+    const index = Number(event.key) - 1;
+    if (index >= 0 && index < 6) {
+      const stock = RELICS.filter((relic) => !game.campaign.relics.includes(relic.id)).slice(0, 6);
+      if (stock[index]) buyRelic(game.campaign, stock[index].id);
+    }
+  }
+});
+
+// ---- the loop ----
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  game.pause = Math.max(0, game.pause - dt);
+
+  if (game.state && game.screen === SCREEN_BATTLE) {
+    if (game.pause === 0) runCourt(dt);
+    for (const unit of game.state.units) unit.flash = Math.max(0, unit.flash - dt);
+    game.pops = game.pops.filter((pop) => {
+      pop.life -= dt * 1.2;
+      return pop.life > 0;
+    });
+    if (game.state.status !== 'active') finishBattle();
+  }
+
+  ui.activeUnit = game.state ? activeUnit(game.state) : null;
+  ui.abilityId = game.abilityId;
+  ui.aim = game.aim;
+  ui.path = game.path;
+  ui.moving = game.moving;
+  ui.pops = game.pops;
+  ui.campaign = game.campaign;
+  renderer.draw(game.state, ui, game.screen);
   requestAnimationFrame(frame);
 }
+requestAnimationFrame(frame);

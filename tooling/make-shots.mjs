@@ -18,17 +18,21 @@ const out = join(root, 'screenshots');
 mkdirSync(out, { recursive: true });
 
 const SHOTS = [
-  { name: '1-title.jpg', query: '?shot=title&seed=7' },
-  { name: '2-aim.jpg', query: '?shot=play&seed=7' },
-  { name: '3-tower.jpg', query: '?shot=tower&seed=11' },
+  { name: '1-title.jpg', query: '?shot=title' },
+  { name: '2-battle.jpg', query: '?shot=battle' },
+  { name: '3-boss.jpg', query: '?shot=boss' },
+  { name: '4-victory.jpg', query: '?shot=victory' },
 ];
 
 // The capture page is index.html plus a script that waits for the shot, then encodes the canvas
-// as a JPEG under 256 KiB and leaves it in the body's data-jpeg attribute for --dump-dom.
+// as a JPEG under 256 KiB and leaves it in the body's data-jpeg attribute for --dump-dom. The
+// preview entry stages the shot instead of starting the interactive game.
 const index = readFileSync(join(root, 'game', 'index.html'), 'utf8');
-const capture = index.replace(
-  '</body>',
-  `<script>
+const capture = index
+  .replace('./src/main.js', './src/preview.js')
+  .replace(
+    '</body>',
+    `<script>
   const LIMITS = [0.92, 0.85, 0.75, 0.65, 0.55];
   let tries = 40;
   function tryExport() {
@@ -44,7 +48,7 @@ const capture = index.replace(
   window.addEventListener('load', tryExport);
 </script>
 </body>`,
-);
+  );
 
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.json': 'application/json' };
 const server = createServer((request, response) => {

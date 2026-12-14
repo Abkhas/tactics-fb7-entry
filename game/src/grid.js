@@ -5,17 +5,21 @@
 //   .  plain    walkable, no cover
 //   c  cover    walkable, 25% cover, blocks shots through it
 //   x  ruins    walkable, 15% cover
-//   r  ridge    walkable for 2 move, blocks shots
+//   r  reef     walkable for 2 move, blocks shots
 //   h  hazard   walkable, burns 2 HP at the start of a turn spent on it
-//   v  void     impassable
+//   v  channel  impassable deep water
+//   w  shallow  flooded this round: walkable for 2 move, no cover (the tide's doing)
+//   d  deep     flooded this round: impassable (the tide's doing)
 
 export const TERRAIN = {
   '.': { name: 'Plain', cost: 1, cover: 0, blocks: false, passable: true },
   c: { name: 'Cover', cost: 1, cover: 25, blocks: true, passable: true },
   x: { name: 'Ruins', cost: 1, cover: 15, blocks: false, passable: true },
-  r: { name: 'Ridge', cost: 2, cover: 0, blocks: true, passable: true },
+  r: { name: 'Reef', cost: 2, cover: 0, blocks: true, passable: true },
   h: { name: 'Hazard', cost: 1, cover: 0, blocks: false, passable: true, burn: 2 },
-  v: { name: 'Void', cost: 0, cover: 0, blocks: true, passable: false },
+  v: { name: 'Channel', cost: 0, cover: 0, blocks: true, passable: false, water: 'deep' },
+  w: { name: 'Shallow', cost: 2, cover: 0, blocks: false, passable: true, water: 'shallow' },
+  d: { name: 'Deep tide', cost: 0, cover: 0, blocks: true, passable: false, water: 'deep' },
 };
 
 export function createGrid(rows) {

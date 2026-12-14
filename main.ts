@@ -1,13 +1,13 @@
-// SIGNALFALL FB8, a turn-based tactics game (Node 22, standard library only): the game is this
+// TIDELEDGER, a turn-based tactics game (Node 22, standard library only): the game is this
 // directory's game/ folder, plain static files a desktop browser loads offline (game/index.html
 // and its ES modules, no library and no network request), and the program hands it in. It copies
 // game/ and screenshots/ from beside this file to /output and writes /output/dossier.json, the
 // summary the judge reads, with the vendored make.fun library.
 //
-// SIGNALFALL is a three-map campaign on a bright signal sheet: an initiative order, priced orders
-// (each ability costs command points), a HIT breakdown (base, cover, flanking, status), and a tower
-// boss, the Null Warden. Click a tinted tile to move, pick an order and a target to aim, Space ends
-// the turn, Esc steps back.
+// TIDELEDGER is a 24-map campaign on the Drowned Coast: the tide rewrites the map every round,
+// priced orders (each ability costs command points) decide the flank, 85% is the lethal line
+// (a hit there restores morale, a miss costs double), and the Tidelord waits on the last map.
+// Click a tinted tile to move, pick an order and a target to aim, Space ends the turn, Esc steps back.
 //
 // Serve it locally with `node serve.ts`, then open http://localhost:8080.
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
